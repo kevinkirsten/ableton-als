@@ -48,6 +48,16 @@ export type AlsSampleRef = {
   readonly sampleRate: number | null
 }
 
+export type AlsWarpMarker = {
+  readonly seconds: number
+  readonly beats: number
+}
+
+export type AlsEnvelopePoint = {
+  readonly time: number
+  readonly value: number
+}
+
 export type AlsClip = {
   readonly kind: "audio" | "midi"
   /** The clip's label, verbatim. */
@@ -69,6 +79,18 @@ export type AlsClip = {
   readonly warpBpm: number | null
   readonly warpMarkerCount: number
   readonly sample: AlsSampleRef | null
+  /** `true` when the clip is deactivated in Live (`<Disabled Value="true" />`): it does not play. */
+  readonly disabled: boolean
+  /** Every warp marker of the clip, in file order. `seconds` is the position in the sample file, `beats` the clip time. */
+  readonly warpMarkers: readonly AlsWarpMarker[]
+  /**
+   * The clip's own volume envelope (the clip envelope whose target is the track's
+   * MainSequencer `VolumeModulationTarget`), as Live stores it: `time` in clip beats
+   * (the same unit as `loopStart`), `value` from -1 (silent) to 1 (unchanged).
+   * Events in file order; Live writes a first event at a huge negative time
+   * (e.g. -63072000) meaning "from the start". `null` when the clip has no such envelope.
+   */
+  readonly volumeEnvelope: readonly AlsEnvelopePoint[] | null
 }
 
 export type AlsTrack = {
@@ -276,18 +298,26 @@ function parseWarp(segment: string): {
   readonly anchorSeconds: number | null
   readonly bpm: number | null
   readonly count: number
+  readonly warpMarkers: readonly AlsWarpMarker[]
 } {
   const markers: Array<{ sec: number; beat: number }> = []
+  const warpMarkers: AlsWarpMarker[] = []
   WARP_MARKER_RE.lastIndex = 0
   let match: RegExpExecArray | null
   while ((match = WARP_MARKER_RE.exec(segment)) !== null) {
-    markers.push({ sec: Number(match[1]), beat: Number(match[2]) })
+    const seconds = Number(match[1])
+    const beats = Number(match[2])
+    markers.push({ sec: seconds, beat: beats })
+    if (Number.isFinite(seconds) && Number.isFinite(beats)) {
+      warpMarkers.push({ seconds, beats })
+    }
   }
   if (markers.length < 2) {
     return {
       anchorSeconds: markers[0]?.sec ?? null,
       bpm: null,
       count: markers.length,
+      warpMarkers,
     }
   }
   const [first, second] = markers
@@ -297,8 +327,18 @@ function parseWarp(segment: string): {
     deltaSeconds > 0
       ? Math.round((deltaBeats / deltaSeconds) * 60 * 1000) / 1000
       : null
-  return { anchorSeconds: first!.sec, bpm, count: markers.length }
+  return {
+    anchorSeconds: first!.sec,
+    bpm,
+    count: markers.length,
+    warpMarkers,
+  }
 }
+
+const CLIP_ENVELOPE_RE = /<ClipEnvelope\b[^>]*>[\s\S]*?<\/ClipEnvelope>/g
+const FLOAT_EVENT_RE = /<FloatEvent\b([^>]*)\/?>/g
+const TIME_ATTRIBUTE_RE = /\bTime="([^"]*)"/
+const VALUE_ATTRIBUTE_RE = /\bValue="([^"]*)"/
 
 /** The last segment of a Live 12 `<Path>` (or `<RelativePath>`) value. */
 function fileNameFromPath(sampleRefBody: string): string | null {
@@ -345,7 +385,41 @@ function parseSampleRef(clipSegment: string): AlsSampleRef | null {
   }
 }
 
-function parseClip(segment: string, kind: "audio" | "midi"): AlsClip {
+function parseFloatEvents(eventsBody: string): readonly AlsEnvelopePoint[] {
+  const points: AlsEnvelopePoint[] = []
+  for (const event of eventsBody.matchAll(FLOAT_EVENT_RE)) {
+    const attributes = event[1] ?? ""
+    const timeMatch = TIME_ATTRIBUTE_RE.exec(attributes)
+    const valueMatch = VALUE_ATTRIBUTE_RE.exec(attributes)
+    if (!timeMatch || !valueMatch) continue
+    const time = Number(timeMatch[1])
+    const value = Number(valueMatch[1])
+    if (Number.isFinite(time) && Number.isFinite(value)) {
+      points.push({ time, value })
+    }
+  }
+  return points
+}
+
+function parseVolumeEnvelope(
+  segment: string,
+  volumeTargetId: number | null
+): readonly AlsEnvelopePoint[] | null {
+  if (volumeTargetId === null) return null
+  for (const envelope of segment.matchAll(CLIP_ENVELOPE_RE)) {
+    const body = envelope[0]
+    if (readNumber(body, "PointeeId") !== volumeTargetId) continue
+    const events = readBlock(body, "Events")
+    return events ? parseFloatEvents(events.body) : []
+  }
+  return null
+}
+
+function parseClip(
+  segment: string,
+  kind: "audio" | "midi",
+  volumeTargetId: number | null
+): AlsClip {
   const loop = readBlock(segment, "Loop")
   const loopBody = loop?.body ?? ""
 
@@ -358,6 +432,11 @@ function parseClip(segment: string, kind: "audio" | "midi"): AlsClip {
     : null
 
   const warp = parseWarp(segment)
+  const envelopesCloseIndex = segment.lastIndexOf("</Envelopes>")
+  const afterEnvelopes =
+    envelopesCloseIndex === -1
+      ? segment
+      : segment.slice(envelopesCloseIndex + "</Envelopes>".length)
 
   return {
     kind,
@@ -375,6 +454,9 @@ function parseClip(segment: string, kind: "audio" | "midi"): AlsClip {
     warpBpm: warp.bpm,
     warpMarkerCount: warp.count,
     sample: kind === "audio" ? parseSampleRef(segment) : null,
+    disabled: readBoolean(afterEnvelopes, "Disabled") ?? false,
+    warpMarkers: kind === "audio" ? warp.warpMarkers : [],
+    volumeEnvelope: parseVolumeEnvelope(segment, volumeTargetId),
   }
 }
 
@@ -387,7 +469,10 @@ const TRACK_OPEN_RE =
 const CLIP_SLOT_RE = /<ClipSlot Id="(-?\d+)">/g
 
 /** The (positional) slots of an already isolated `<ClipSlotList>`. */
-function parseSlots(listBody: string): ReadonlyArray<AlsClip | null> {
+function parseSlots(
+  listBody: string,
+  volumeTargetId: number | null
+): ReadonlyArray<AlsClip | null> {
   const starts: number[] = []
   CLIP_SLOT_RE.lastIndex = 0
   let match: RegExpExecArray | null
@@ -399,11 +484,34 @@ function parseSlots(listBody: string): ReadonlyArray<AlsClip | null> {
     const end = index + 1 < starts.length ? starts[index + 1]! : listBody.length
     const slot = listBody.slice(start, end)
     const audioIndex = slot.indexOf("<AudioClip ")
-    if (audioIndex !== -1) return parseClip(slot.slice(audioIndex), "audio")
+    if (audioIndex !== -1) {
+      return parseClip(slot.slice(audioIndex), "audio", volumeTargetId)
+    }
     const midiIndex = slot.indexOf("<MidiClip ")
-    if (midiIndex !== -1) return parseClip(slot.slice(midiIndex), "midi")
+    if (midiIndex !== -1) {
+      return parseClip(slot.slice(midiIndex), "midi", volumeTargetId)
+    }
     return null
   })
+}
+
+const VOLUME_TARGET_ID_RE = /<VolumeModulationTarget\b[^>]*\sId="([^"]*)"/
+
+function mainSequencerVolumeTargetId(
+  trackSegment: string,
+  listStart: number
+): number | null {
+  const openIndex = trackSegment.lastIndexOf("<MainSequencer", listStart)
+  if (openIndex === -1) return null
+  const openEnd = trackSegment.indexOf(">", openIndex)
+  if (openEnd === -1) return null
+  const closeIndex = trackSegment.indexOf("</MainSequencer>", openEnd + 1)
+  if (closeIndex === -1) return null
+  const mainBody = trackSegment.slice(openEnd + 1, closeIndex)
+  const targetMatch = VOLUME_TARGET_ID_RE.exec(mainBody)
+  if (!targetMatch) return null
+  const targetId = Number(targetMatch[1])
+  return Number.isFinite(targetId) ? targetId : null
 }
 
 export function parseTracks(xml: string): readonly AlsTrack[] {
@@ -450,7 +558,11 @@ function tracksOf(xml: string): readonly AlsTrack[] {
       const main = xml.lastIndexOf("<MainSequencer", absolute)
       const freeze = xml.lastIndexOf("<FreezeSequencer", absolute)
       if (main > freeze) {
-        sessionClips = parseSlots(list.body)
+        const volumeTargetId = mainSequencerVolumeTargetId(
+          segment,
+          list.start
+        )
+        sessionClips = parseSlots(list.body, volumeTargetId)
         break
       }
     }

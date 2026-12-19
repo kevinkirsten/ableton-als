@@ -467,3 +467,156 @@ describe("readSceneTempo", () => {
     })
   })
 })
+
+describe("clip deactivation, warp markers and volume envelope", () => {
+  function clipXml(
+    options: {
+      readonly disabled?: boolean
+      readonly envelopes?: string
+      readonly markers?: string
+    } = {}
+  ): string {
+    const envelopes =
+      options.envelopes === undefined
+        ? ""
+        : `<Envelopes><Envelopes>${options.envelopes}</Envelopes></Envelopes>`
+    const disabled =
+      options.disabled === undefined
+        ? ""
+        : `<Disabled Value="${options.disabled}" />`
+    const markers =
+      options.markers ??
+      `<WarpMarker Id="0" SecTime="0" BeatTime="0" />
+       <WarpMarker Id="1" SecTime="0.015625" BeatTime="0.03125" />`
+    return `<AudioClip Id="1" Time="0">
+      <Loop>
+        <LoopStart Value="0" />
+        <LoopEnd Value="16" />
+        <LoopOn Value="false" />
+      </Loop>
+      <Name Value="CLIP" />
+      ${envelopes}
+      ${disabled}
+      <IsWarped Value="true" />
+      <WarpMarkers>${markers}</WarpMarkers>
+    </AudioClip>`
+  }
+
+  function clipEnvelope(pointeeId: number): string {
+    return `<ClipEnvelope Id="0">
+      <EnvelopeTarget>
+        <PointeeId Value="${pointeeId}" />
+      </EnvelopeTarget>
+      <Automation>
+        <Events>
+          <FloatEvent Id="206" Time="-63072000" Value="-1" />
+          <FloatEvent Id="205" Time="110" Value="-1" />
+          <FloatEvent Id="1" Time="110" Value="1" />
+          <FloatEvent Id="22" Time="118" Value="1" />
+          <FloatEvent Id="95" Time="118" Value="-1" />
+        </Events>
+      </Automation>
+    </ClipEnvelope>`
+  }
+
+  function documentFor(
+    clip: string,
+    targets: { readonly main?: string; readonly freeze?: string } = {}
+  ): string {
+    return `<Ableton MajorVersion="5" MinorVersion="10.0_377" Creator="Ableton Live 10.1.43">
+      <LiveSet>
+        <Tracks>
+          <AudioTrack Id="30">
+            <Name><EffectiveName Value="TRACK" /></Name>
+            <DeviceChain>
+              <FreezeSequencer>
+                <ClipSlotList>${slot(null, 0)}</ClipSlotList>
+                ${targets.freeze ?? ""}
+              </FreezeSequencer>
+              <MainSequencer>
+                <ClipSlotList>${slot(clip, 0)}</ClipSlotList>
+                <Sample><ArrangerAutomation><Events /></ArrangerAutomation></Sample>
+                ${targets.main ?? ""}
+              </MainSequencer>
+            </DeviceChain>
+          </AudioTrack>
+        </Tracks>
+        <Scenes><Scene Id="1" Value="" /></Scenes>
+      </LiveSet>
+    </Ableton>`
+  }
+
+  function firstClip(xml: string) {
+    return parseAlsDocument(xml).tracks[0]!.sessionClips[0]!
+  }
+
+  it("reads clip deactivation, defaulting to false when absent", () => {
+    expect(
+      firstClip(documentFor(clipXml({ disabled: true, envelopes: clipEnvelope(1) })))
+        .disabled
+    ).toBe(true)
+    expect(firstClip(documentFor(clipXml({ disabled: false }))).disabled).toBe(
+      false
+    )
+    expect(firstClip(documentFor(clipXml())).disabled).toBe(false)
+  })
+
+  it("returns every warp marker in file order", () => {
+    const markers = `
+      <WarpMarker Id="0" SecTime="0" BeatTime="0" />
+      <WarpMarker Id="1" SecTime="0.015625" BeatTime="0.03125" />
+      <WarpMarker Id="2" SecTime="1.5" BeatTime="4" />`
+    const clip = firstClip(documentFor(clipXml({ markers })))
+    expect(clip.warpMarkers).toEqual([
+      { seconds: 0, beats: 0 },
+      { seconds: 0.015625, beats: 0.03125 },
+      { seconds: 1.5, beats: 4 },
+    ])
+  })
+
+  it("reports no warp markers for a MIDI clip", () => {
+    const midi = `<MidiClip Id="1" Time="0">
+      <Name Value="MIDI" />
+      <Disabled Value="true" />
+    </MidiClip>`
+    const clip = firstClip(documentFor(midi))
+    expect(clip.kind).toBe("midi")
+    expect(clip.disabled).toBe(true)
+    expect(clip.warpMarkers).toEqual([])
+    expect(clip.volumeEnvelope).toBeNull()
+  })
+
+  it("reads the volume envelope that targets the MainSequencer VolumeModulationTarget", () => {
+    const clip = firstClip(
+      documentFor(clipXml({ envelopes: clipEnvelope(54833), disabled: false }), {
+        main: `<VolumeModulationTarget Id="54833"><LockEnvelope Value="0" /></VolumeModulationTarget>`,
+      })
+    )
+    expect(clip.volumeEnvelope).toEqual([
+      { time: -63072000, value: -1 },
+      { time: 110, value: -1 },
+      { time: 110, value: 1 },
+      { time: 118, value: 1 },
+      { time: 118, value: -1 },
+    ])
+  })
+
+  it("ignores envelopes targeting another target, including the FreezeSequencer volume target", () => {
+    const main = `<VolumeModulationTarget Id="54833"><LockEnvelope Value="0" /></VolumeModulationTarget>`
+    const freeze = `<VolumeModulationTarget Id="999"><LockEnvelope Value="0" /></VolumeModulationTarget>`
+
+    const otherTarget = firstClip(
+      documentFor(clipXml({ envelopes: clipEnvelope(54834) }), {
+        main:
+          main +
+          `<TranspositionModulationTarget Id="54834"><LockEnvelope Value="0" /></TranspositionModulationTarget>`,
+      })
+    )
+    expect(otherTarget.volumeEnvelope).toBeNull()
+
+    const freezeTarget = firstClip(
+      documentFor(clipXml({ envelopes: clipEnvelope(999) }), { main, freeze })
+    )
+    expect(freezeTarget.volumeEnvelope).toBeNull()
+  })
+})

@@ -51,11 +51,13 @@ export {
   unescapeXml,
   type AlsClip,
   type AlsDocument,
+  type AlsEnvelopePoint,
   type AlsHeader,
   type AlsSampleRef,
   type AlsScene,
   type AlsTimeSignature,
   type AlsTrack,
+  type AlsWarpMarker,
   type SceneSchemaVersion,
   type SceneTempo,
 } from "./core/document.js"
